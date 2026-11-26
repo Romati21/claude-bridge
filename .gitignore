@@ -1,8 +1,10 @@
 # --- Секреты и личные данные (НИКОГДА не коммитить) ---
-bridge/config.json          # личные пути/прокси; создаётся из config.example.json
-bridge/certs/               # TLS-ключи моста и iroh-ключ
-bridge/pairings.json        # токены доверенных устройств
-bridge/internet.json        # состояние p2p-доступа
+# ВАЖНО: gitignore не поддерживает комментарии в конце строки — комментарий
+# делал шаблон нерабочим, и config.json с pairings.json уходили в untracked.
+bridge/config.json
+bridge/certs/
+bridge/pairings.json
+bridge/internet.json
 bridge/certs/tunnel-allow.txt
 *.pem
 *.key

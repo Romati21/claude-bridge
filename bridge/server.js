@@ -11,6 +11,7 @@ const { execSync, spawn, spawnSync } = require('child_process');
 const { WebSocketServer } = require('ws');
 const { Bonjour } = require('bonjour-service');
 const qrcode = require('qrcode-terminal');
+const herdr = require('./herdr');
 
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 // Первый запуск: личного config.json ещё нет — создаём его из примера.
@@ -867,6 +868,40 @@ function devicesMsg(ws) {
   };
 }
 
+// ----------------------------------------------- herdr: валидация запросов
+
+// pane_id у herdr всегда вида «w<число>:p<hex>» (w1:p4, w5:pE — суффикс
+// панели шестнадцатеричный, pE это 14-я панель воркспейса). Регексп
+// работает в две стороны: отсеивает мусор в herdr-командах и отличает id
+// herdr-панели от id claude-сессии (s12-ab34cd) в case 'input' — форматы
+// не пересекаются, путаницы не будет.
+const HERDR_PANE_RE = /^w\d+:p[0-9a-fA-F]+$/;
+
+// Whitelist клавиш для send-keys: команда пишет в ЖИВОЙ терминал
+// пользователя, поэтому пропускаем только то, что реально нужно для ответов
+// агентам — esc/enter/tab, навигация по спискам выбора, ctrl+c, цифры и
+// буквы подтверждений. herdr валидирует имена клавиш и сам, но проверка до
+// spawn не пускает в CLI даже ещё не известные нам имена. 8 клавиш за раз
+// хватает на «down down enter», а сериями длиннее уже не ответ, а автоматизация.
+const HERDR_KEYS = new Set([
+  'esc', 'enter', 'tab', 'up', 'down', 'left', 'right', 'ctrl+c',
+  '1', '2', '3', '0', 'y', 'n', 'a', 'space',
+]);
+const HERDR_KEYS_MAX = 8;
+
+// Управляющие символы вырезаем из текста перед отправкой в herdr, оставляя
+// только \n и \t: телефонные клиенты присылают хвосты \r (и прочий мусор
+// при копипасте), а возврат каретки в тексте для агента или терминала —
+// всегда порча ввода. \x7f (DEL) — тот же класс мусора.
+const CTRL_RE = /[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f]/g;
+
+// Общая чистка текста для herdr: лимит 4000 символов (защита и от опечатки
+// клиента, и от раздувания argv) плюс вырез управляющих символов. Нужна и в
+// herdrText, и в case 'input' — кнопки уведомлений шлют данные тем же каналом.
+function sanitizeHerdrText(t) {
+  return String(t).slice(0, 4000).replace(CTRL_RE, '');
+}
+
 wss.on('connection', (ws, req) => {
   const connUrl = new URL(req.url, 'http://x');
   if (!authed(req, connUrl)) {
@@ -916,6 +951,30 @@ wss.on('connection', (ws, req) => {
         break;
       }
       case 'input':
+        // Ответ с кнопок push-уведомления на herdr-панель: такие m.id имеют
+        // формат pane_id (w1:p4), а не id claude-сессии. Так кнопки «Да (1) /
+        // Нет (Esc)» в уведомлениях телефона доходят до агента напрямую,
+        // не попадая в claude-PTY (сессии с таким id и не существует).
+        if (HERDR_PANE_RE.test(m.id || '')) {
+          if (m.data === '\u001b') {
+            // Esc с кнопки уведомления — это КЛАВИША, а не текст: send-text
+            // вставил бы в терминал литеральный символ ESC и испортил ввод.
+            // Проверяем ДО чистки: sanitize вырезал бы \x1b вместе с мусором.
+            herdr.sendKeys(m.id, ['esc']).catch((e) => {
+              console.error('herdr: esc с уведомления не доставлен:', e.message);
+            });
+          } else if (typeof m.data === 'string') {
+            const data = sanitizeHerdrText(m.data);
+            // пустая строка после чистки — случайное нажатие кнопки;
+            // пустой prompt агенту не нужен
+            if (data) {
+              herdr.sendText(m.id, data).catch((e) => {
+                console.error('herdr: ответ с уведомления не доставлен:', e.message);
+              });
+            }
+          }
+          break;
+        }
         if (s && s.alive) {
           if (s.lastInput !== ws) {
             s.lastInput = ws; // клиент начал печатать — PTY подстраивается под него
@@ -1001,6 +1060,82 @@ wss.on('connection', (ws, req) => {
           ws.send(JSON.stringify(devicesMsg(ws)));
         }
         break;
+      case 'herdrList': {
+        // Телефон спрашивает состояние панелей агентов (подключение, открытие
+        // вкладки). Отдаём сохранённый снапшот опроса; до первого успешного
+        // опроса — честный пустой список: реальное состояние приедет первым
+        // же broadcast herdrState, обычно в течение пары секунд.
+        const snap = herdr.snapshot();
+        ws.send(JSON.stringify(snap
+          ? { type: 'herdrState', ...snap }
+          : { type: 'herdrState', agents: [], workspaces: [], at: 0 }));
+        break;
+      }
+      case 'herdrRead': {
+        // Просмотр вывода панели агента. pane_id валидируем жёстко по формату
+        // herdr: значение уходит в аргументы CLI без shell, но и «почти
+        // правильные» id гасим сразу — телефон не должен ждать ответа на
+        // заведомо неисполнимый запрос. lines зажимаем в [1,1000]: ноль и
+        // отрицательные бессмысленны, а без верхнего предела опечатка
+        // вытащила бы мегабайты скроллбэка в WS.
+        if (!HERDR_PANE_RE.test(m.pane || '')) {
+          ws.send(JSON.stringify({ type: 'herdrErr', op: 'read', pane: m.pane, message: 'Недопустимая панель' }));
+          break;
+        }
+        const lines = Math.min(1000, Math.max(1, parseInt(m.lines, 10) || 300));
+        herdr.readPane(m.pane, lines).then((text) => {
+          ws.send(JSON.stringify({ type: 'herdrOutput', pane: m.pane, text, at: Date.now() }));
+        }, () => {
+          ws.send(JSON.stringify({ type: 'herdrErr', op: 'read', pane: m.pane, message: 'Не удалось прочитать панель' }));
+        });
+        break;
+      }
+      case 'herdrText': {
+        // Ответ агенту из UI телефона. Текст чистим (управляющие символы,
+        // лимит 4000): поле ввода на телефоне присылает и хвосты \r, и
+        // копипасту с ANSI-мусором — всё это не должно доходить до агента.
+        // Пустая после чистки строка — отдельный отказ: отличить его от
+        // «herdr не отвечает» полезно при разборе жалоб «кнопка не работает».
+        if (!HERDR_PANE_RE.test(m.pane || '')) {
+          ws.send(JSON.stringify({ type: 'herdrErr', op: 'text', pane: m.pane, message: 'Недопустимая панель' }));
+          break;
+        }
+        const text = typeof m.text === 'string' ? sanitizeHerdrText(m.text) : '';
+        if (!text) {
+          ws.send(JSON.stringify({ type: 'herdrErr', op: 'text', pane: m.pane, message: 'Пустой текст' }));
+          break;
+        }
+        herdr.sendText(m.pane, text).then(() => {
+          ws.send(JSON.stringify({ type: 'herdrOk', op: 'text', pane: m.pane }));
+        }, () => {
+          ws.send(JSON.stringify({ type: 'herdrErr', op: 'text', pane: m.pane, message: 'Не удалось отправить' }));
+        });
+        break;
+      }
+      case 'herdrKeys': {
+        // Логические клавиши в панель: навигация по выборам агента
+        // (down/enter), подтверждения (y/n/цифры), отмена (esc). Whitelist
+        // обязателен: команда пишет в живой терминал пользователя, и всё,
+        // что не нужно для ответов агентам, туда попадать не должно. Чужое
+        // имя отклоняем молча (один herdrErr) — это шум, а не событие.
+        if (!HERDR_PANE_RE.test(m.pane || '')) {
+          ws.send(JSON.stringify({ type: 'herdrErr', op: 'keys', pane: m.pane, message: 'Недопустимая панель' }));
+          break;
+        }
+        const keysOk = Array.isArray(m.keys) && m.keys.length >= 1 && m.keys.length <= HERDR_KEYS_MAX &&
+          m.keys.every((k) => HERDR_KEYS.has(String(k).trim().toLowerCase()));
+        if (!keysOk) {
+          ws.send(JSON.stringify({ type: 'herdrErr', op: 'keys', pane: m.pane, message: 'Недопустимая клавиша' }));
+          break;
+        }
+        const keys = m.keys.map((k) => String(k).trim().toLowerCase());
+        herdr.sendKeys(m.pane, keys).then(() => {
+          ws.send(JSON.stringify({ type: 'herdrOk', op: 'keys', pane: m.pane }));
+        }, () => {
+          ws.send(JSON.stringify({ type: 'herdrErr', op: 'keys', pane: m.pane, message: 'Не удалось отправить' }));
+        });
+        break;
+      }
     }
   });
 
@@ -1080,6 +1215,14 @@ server.listen(CONFIG.port, CONFIG.host, () => {
   }
 
   restoreSessions();
+
+  // Интеграция herdr: опрос панелей агентов и push-уведомления об их
+  // статусах. Инициализируем ПОСЛЕ поднятия сервера: проблемы с herdr (нет
+  // бинаря, лежит сервер) не должны мешать старту самого моста — модуль
+  // в этом случае тихо отключает себя. А запускать опрос надо рано: телефон
+  // может подключиться в первый же миг, и пустой herdrList — худший первый
+  // ответ. Частота опроса — CONFIG.herdrPollSec (сек, дефолт 4): см. herdr.js.
+  herdr.init({ config: CONFIG, broadcast });
 
   const pairPayload = JSON.stringify({
     cb: 1, host: ip, port: CONFIG.port, code: pairState.code, fp: FINGERPRINT,

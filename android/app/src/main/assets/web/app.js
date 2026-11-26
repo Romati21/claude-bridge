@@ -22,6 +22,13 @@ let current = localStorage.getItem('currentSession') || null;
 let reconnectDelay = 500;
 let audioCtx = null;
 
+// herdr: снапшот агентов/воркспейсов + режим (open) и открытая панель (pane)
+let herdr = { agents: [], workspaces: [], open: false, pane: null, at: 0, pending: false };
+let herdrTimer = null; // опрос открытой панели
+let herdrToastTimer = null; // автоскрытие тоста herdr
+let herdrNotifyPane = null; // панель последнего herdr-уведомления в баннере:
+                            // status working по ней гасит баннер, как телефон
+
 // ------------------------------------------------------------ terminal
 
 const term = new Terminal({
@@ -433,14 +440,14 @@ $('#pasteBtn').addEventListener('click', async () => {
 // Кнопка «в конец»: появляется, когда мы пролистали вверх
 const toBottom = $('#toBottom');
 toBottom.addEventListener('click', () => term.scrollToBottom());
-term.onScroll(() => {
+// одна функция и для скролла, и для новых данных, и для возврата из herdr —
+// там кнопка пряталась принудительно и состояние надо восстановить
+function syncToBottom() {
   const b = term.buffer.active;
   toBottom.classList.toggle('hidden', b.viewportY >= b.baseY);
-});
-term.onWriteParsed(() => {
-  const b = term.buffer.active;
-  toBottom.classList.toggle('hidden', b.viewportY >= b.baseY);
-});
+}
+term.onScroll(syncToBottom);
+term.onWriteParsed(syncToBottom);
 
 // ------------------------------------------------------------ websocket
 
@@ -469,6 +476,8 @@ function connect() {
     reconnectDelay = 500;
     setStatus('🟢'); // в панели показываем только индикатор, чтобы не занимать место
     if (current) attach(current, false);
+    // herdr-снапшот: список агентов должен быть готов до первого открытия вкладки
+    send({ type: 'herdrList' });
   };
 
   ws.onmessage = (ev) => {
@@ -505,6 +514,26 @@ function connect() {
       case 'notify':
         onNotify(m);
         break;
+      case 'herdrState':
+        herdrOnState(m);
+        break;
+      case 'herdrOutput':
+        herdrOnOutput(m);
+        break;
+      case 'herdrOk':
+        herdrOnOk(m);
+        break;
+      case 'herdrErr':
+        herdrOnErr(m);
+        break;
+      case 'status':
+        // агент herdr снова работает — его баннер больше не актуален
+        // (для claude-сессий status обрабатывает нативный сервис телефона)
+        if (m.status === 'working' && herdrNotifyPane && herdrNotifyPane === m.id) {
+          herdrNotifyPane = null;
+          $('#banner').classList.add('hidden');
+        }
+        break;
       case 'devices':
         renderDevices(m);
         break;
@@ -512,13 +541,19 @@ function connect() {
   };
 
   ws.onclose = () => {
+    // соединение умерло — опрос открытой панели бессмысленно дёргает
+    // «мёртвый» send каждые 3 секунды до реконнекта; остановим.
+    // herdr.pane не сбрасываем: после реконнекта detail продолжит сам.
+    herdrStopTimer();
     setStatus('🔴 реконнект…');
     scheduleReconnect();
   };
   ws.onerror = () => ws.close();
 }
 
-const NO_ID_TYPES = ['create', 'list', 'devices'];
+// herdr-команды адресованы панели (pane), а не id сессии — без этого списка
+// send() их отбросил бы
+const NO_ID_TYPES = ['create', 'list', 'devices', 'herdrList', 'herdrRead', 'herdrText', 'herdrKeys'];
 function send(obj) {
   if (ws && ws.readyState === 1 && (obj.id || NO_ID_TYPES.includes(obj.type))) {
     ws.send(JSON.stringify(obj));
@@ -583,7 +618,25 @@ function onNotify(m) {
   const banner = $('#banner');
   banner.textContent = '🔔 ' + text;
   banner.classList.remove('hidden');
-  banner.onclick = () => { banner.classList.add('hidden'); if (m.id) attach(m.id, true); };
+  // herdr-панель имеет id вида w1:p1 / w5:pE (суффикс шестнадцатеричный) —
+  // клик открывает её в представлении herdr;
+  // claude-сессии ведут себя как раньше: клик — attach
+  const herdrPane = typeof m.id === 'string' && /^w\d+:p[0-9a-fA-F]+$/.test(m.id);
+  // запоминаем панель: status working по ней (агент возобновил работу)
+  // должен убрать баннер, не дожидаясь 15-секундного таймаута
+  herdrNotifyPane = herdrPane ? m.id : null;
+  banner.onclick = () => {
+    banner.classList.add('hidden');
+    if (herdrPane) {
+      if (!herdr.open) herdrSetMode(true);
+      herdrOpenDetail(m.id);
+    } else if (m.id) {
+      // возврат к терминалу claude-сессии: если открыт режим herdr — выходим
+      // из него, иначе attach переключит сессию, а экран останется на списке
+      if (herdr.open) herdrSetMode(false);
+      attach(m.id, true);
+    }
+  };
   setTimeout(() => banner.classList.add('hidden'), 15_000);
 
   if (navigator.vibrate) navigator.vibrate([120, 60, 120]);
@@ -840,5 +893,237 @@ $('#createOk').addEventListener('click', () => {
   send({ type: 'create', cwd, args: cargs });
   $('#newDialog').close();
 });
+
+// ------------------------------------------------------------ herdr
+// Агенты мультиплексора herdr: список по воркспейсам и вид панели с живым
+// выводом агента. Мост сам присылает снапшот (herdrState) и по запросу
+// отдаёт содержимое панели (herdrOutput).
+
+const HERDR_STALE_MS = 10_000; // снапшот старше — просим свежий
+const HERDR_POLL_MS = 3000; // интервал опроса открытой панели
+const HERDR_LABELS = {
+  idle: 'свободен',
+  working: 'работает',
+  blocked: 'ждёт ответа',
+  done: 'готов',
+};
+
+$('#herdrBtn').addEventListener('click', () => herdrSetMode(!herdr.open));
+
+// Переключение терминал ↔ herdr: клавиатура и «в конец» относятся к
+// терминалу — в режиме herdr прячем, при возврате восстанавливаем
+// (#toBottom — по фактическому положению прокрутки).
+function herdrSetMode(on) {
+  herdr.open = on;
+  $('#herdrview').classList.toggle('hidden', !on);
+  $('#termwrap').classList.toggle('hidden', on);
+  $('#controls').classList.toggle('hidden', on);
+  $('#toBottom').classList.toggle('hidden', on);
+  $('#herdrBtn').classList.toggle('active', on);
+  if (on) {
+    if (!herdr.at || Date.now() - herdr.at > HERDR_STALE_MS) herdrRefresh();
+    herdrRenderList();
+  } else {
+    herdrCloseDetail();
+    syncToBottom();
+  }
+}
+
+function herdrOnState(m) {
+  herdr.agents = m.agents || [];
+  herdr.workspaces = m.workspaces || [];
+  herdr.at = m.at || Date.now();
+  herdr.pending = false;
+  if (!herdr.open) return;
+  if (herdr.pane != null) herdrRefreshDetail();
+  else herdrRenderList();
+}
+
+function herdrRefresh() {
+  herdr.pending = true;
+  send({ type: 'herdrList' });
+}
+
+function herdrStatusClass(s) {
+  return ['idle', 'working', 'blocked', 'done'].includes(s) ? s : 'unknown';
+}
+
+function herdrBasename(p) {
+  const s = String(p || '').replace(/\/+$/, '');
+  const i = s.lastIndexOf('/');
+  return i < 0 ? s : s.slice(i + 1);
+}
+
+function herdrRenderList() {
+  const box = $('#herdrlist');
+  box.innerHTML = '';
+  if (!herdr.agents.length) {
+    const empty = document.createElement('div');
+    empty.className = 'hempty';
+    empty.textContent = 'Herdr не запущен или недоступен';
+    const meta = document.createElement('div');
+    meta.className = 'hmeta';
+    meta.textContent = herdr.pending
+      ? 'запрашиваю список…'
+      : (herdr.at ? 'обновлено ' + new Date(herdr.at).toLocaleTimeString() : 'данных нет');
+    empty.appendChild(meta);
+    box.appendChild(empty);
+    return;
+  }
+  // группируем по воркспейсам (заголовки — в порядке их номеров)
+  const wsMap = new Map();
+  for (const w of herdr.workspaces) wsMap.set(w.workspace_id, w);
+  const groups = new Map();
+  for (const a of herdr.agents) {
+    if (!groups.has(a.workspace_id)) groups.set(a.workspace_id, []);
+    groups.get(a.workspace_id).push(a);
+  }
+  const wids = [...groups.keys()].sort((x, y) => {
+    const wx = wsMap.get(x); const wy = wsMap.get(y);
+    return ((wx && wx.number) || 0) - ((wy && wy.number) || 0);
+  });
+  for (const wid of wids) {
+    const w = wsMap.get(wid);
+    const head = document.createElement('div');
+    head.className = 'hws';
+    head.textContent = (w && w.label) || wid;
+    box.appendChild(head);
+    const list = groups.get(wid);
+    list.sort((x, y) => (x.title || '').localeCompare(y.title || ''));
+    for (const a of list) box.appendChild(herdrRow(a));
+  }
+}
+
+function herdrRow(a) {
+  const row = document.createElement('button');
+  row.type = 'button';
+  row.className = 'hagent';
+
+  const dot = document.createElement('span');
+  dot.className = 'hdot ' + herdrStatusClass(a.status);
+  row.appendChild(dot);
+
+  const title = document.createElement('span');
+  title.className = 'htitle';
+  const t = a.title || a.pane_id;
+  title.textContent = t.length > 40 ? t.slice(0, 40) + '…' : t;
+  row.appendChild(title);
+
+  // имя агента для бейджа: мост кладёт строку в agent или имя в name
+  const agentName = a.agent && typeof a.agent === 'object' ? a.agent.name : (a.name || a.agent);
+  if (agentName) {
+    const name = document.createElement('span');
+    name.className = 'hname';
+    name.textContent = agentName;
+    row.appendChild(name);
+  }
+
+  const cwd = document.createElement('span');
+  cwd.className = 'hcwd';
+  cwd.textContent = herdrBasename(a.cwd);
+  row.appendChild(cwd);
+
+  row.addEventListener('click', () => herdrOpenDetail(a.pane_id));
+  return row;
+}
+
+function herdrOpenDetail(pane) {
+  herdr.pane = pane;
+  herdrRefreshDetail();
+  $('#herdrOut').textContent = '';
+  $('#herdrlist').classList.add('hidden');
+  $('#herdrdetail').classList.remove('hidden');
+  send({ type: 'herdrRead', pane, lines: 300 });
+  if (!herdrTimer) {
+    // опрашиваем панель, только пока detail открыт, режим herdr активен
+    // и вкладка видима — в фоне трафика не создаём
+    herdrTimer = setInterval(() => {
+      if (!herdr.open || herdr.pane == null) { herdrStopTimer(); return; }
+      if (document.visibilityState !== 'visible') return;
+      send({ type: 'herdrRead', pane: herdr.pane, lines: 300 });
+    }, HERDR_POLL_MS);
+  }
+}
+
+function herdrRefreshDetail() {
+  const a = herdr.agents.find((x) => x.pane_id === herdr.pane);
+  $('#herdrTitle').textContent = (a && a.title) || herdr.pane;
+  herdrSetBadge(a ? a.status : null);
+}
+
+function herdrSetBadge(status) {
+  const el = $('#herdrBadge');
+  el.textContent = HERDR_LABELS[status] || '?';
+  el.className = 'hbadge ' + herdrStatusClass(status);
+}
+
+function herdrCloseDetail() {
+  herdrStopTimer();
+  herdr.pane = null;
+  $('#herdrdetail').classList.add('hidden');
+  $('#herdrlist').classList.remove('hidden');
+  $('#herdrOut').textContent = '';
+  $('#herdrInput').value = '';
+}
+
+function herdrStopTimer() {
+  if (herdrTimer) { clearInterval(herdrTimer); herdrTimer = null; }
+}
+
+function herdrOnOutput(m) {
+  if (m.pane !== herdr.pane) return; // поздний ответ уже закрытой панели
+  const out = $('#herdrOut');
+  // автоскролл — только если пользователь у низа; читает историю — не дёргаем
+  const stick = out.scrollHeight - out.scrollTop - out.clientHeight < 60;
+  out.textContent = m.text || '';
+  if (stick) out.scrollTop = out.scrollHeight;
+}
+
+$('#herdrBack').addEventListener('click', () => { herdrCloseDetail(); herdrRenderList(); });
+
+// управляющие клавиши открытой панели
+function herdrKeys(keys) {
+  if (herdr.pane == null) return;
+  send({ type: 'herdrKeys', pane: herdr.pane, keys });
+}
+$('#herdrEsc').addEventListener('click', () => herdrKeys(['esc']));
+$('#herdrCtrlC').addEventListener('click', () => herdrKeys(['ctrl+c']));
+$('#herdrEnter').addEventListener('click', () => herdrKeys(['enter']));
+
+function herdrSendText() {
+  if (herdr.pane == null) return;
+  // управляющие символы в тексте бессмысленны (Enter добавит мост),
+  // остальное урезаем до разумного предела
+  const text = $('#herdrInput').value.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 4000);
+  if (!text) return;
+  send({ type: 'herdrText', pane: herdr.pane, text });
+  // поле не чистим сразу: при ошибке (herdrErr) удобно поправить и послать
+  // снова — чистим по подтверждению доставки (herdrOk, op 'text')
+}
+
+$('#herdrSend').addEventListener('click', herdrSendText);
+$('#herdrInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); herdrSendText(); }
+});
+
+function herdrOnOk(m) {
+  if (m.op === 'text' && m.pane === herdr.pane) $('#herdrInput').value = '';
+  herdrToast(m.op === 'keys' ? '⌨ клавиши отправлены' : '✓ отправлено');
+}
+
+function herdrOnErr(m) {
+  herdrToast('⚠ Herdr: ' + (m.message || 'ошибка'), 4000);
+}
+
+// Тост через баннер уведомлений — но без beep/vibrate: это реакция на
+// действие самого пользователя, а не событие извне.
+function herdrToast(text, ms) {
+  const b = $('#banner');
+  b.textContent = text;
+  b.classList.remove('hidden');
+  b.onclick = () => b.classList.add('hidden');
+  clearTimeout(herdrToastTimer);
+  herdrToastTimer = setTimeout(() => b.classList.add('hidden'), ms || 2000);
+}
 
 connect();

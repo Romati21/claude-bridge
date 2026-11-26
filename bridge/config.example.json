@@ -10,5 +10,6 @@
   "mdnsName": "claude-bridge",
   "sttPython": "python3",
   "sttModel": "large-v3",
-  "sttLanguage": "en"
+  "sttLanguage": "en",
+  "herdrPollSec": 4
 }

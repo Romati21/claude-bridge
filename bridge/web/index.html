@@ -17,6 +17,7 @@
   <header id="topbar">
     <div id="tabs"></div>
     <div id="status">⚪</div>
+    <button id="herdrBtn" title="Herdr">🛰</button>
     <button id="devBtn" title="Устройства">⚙</button>
     <button id="newBtn" title="Новая сессия">＋</button>
   </header>
@@ -32,6 +33,30 @@
     <div id="terminal"></div>
     <div id="placeholder">Нет активной сессии.<br>Нажмите ＋, чтобы запустить Claude Code.</div>
   </main>
+
+  <div id="herdrview" class="hidden">
+    <div id="herdrlist"></div>
+    <div id="herdrdetail" class="hidden">
+      <div id="herdrhead">
+        <button id="herdrBack" title="Назад к списку агентов">←</button>
+        <div id="herdrTitle"></div>
+        <span id="herdrBadge"></span>
+      </div>
+      <pre id="herdrOut"></pre>
+      <div id="herdractions">
+        <div id="herdrkeys">
+          <button id="herdrEsc">Esc</button>
+          <button id="herdrCtrlC">^C</button>
+          <button id="herdrEnter">⏎</button>
+        </div>
+        <div id="herdrrow">
+          <input id="herdrInput" type="text" placeholder="Сообщение агенту…" autocomplete="off">
+          <button id="herdrSend" title="Отправить">➤</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <button id="toBottom" class="hidden" title="В конец">▼</button>
 
   <div id="voice" class="hidden">
