@@ -132,8 +132,10 @@ body.has-session #placeholder { display: none; }
   flex: 1; min-height: 0; display: flex; flex-direction: column;
   background: #0b1120; overflow: hidden;
 }
-/* одно правило на все прячущиеся контейнеры переключения режима */
-#herdrview.hidden, #herdrdetail.hidden, #termwrap.hidden, #controls.hidden { display: none; }
+/* одно правило на все прячущиеся контейнеры переключения режима.
+   #herdrlist здесь обязателен: без него список остаётся flex:1 рядом
+   с detail — и тот зажимается в нижнюю половину экрана. */
+#herdrview.hidden, #herdrlist.hidden, #herdrdetail.hidden, #termwrap.hidden, #controls.hidden { display: none; }
 
 #herdrlist { flex: 1; overflow-y: auto; }
 .hws {
