@@ -1084,7 +1084,8 @@ wss.on('connection', (ws, req) => {
         }
         const lines = Math.min(1000, Math.max(1, parseInt(m.lines, 10) || 300));
         // ANSI-режим: телефон рендерит вывод в xterm — цвета и подсветку
-        // кода даёт сам TUI агента.
+        // кода даёт сам TUI агента. Строки логические (unwrapped):
+        // клиент переносит их на ширину экрана телефона.
         herdr.readPane(m.pane, lines, true).then((text) => {
           ws.send(JSON.stringify({ type: 'herdrOutput', pane: m.pane, text, at: Date.now() }));
         }, () => {

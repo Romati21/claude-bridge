@@ -34,7 +34,7 @@ let herdrTerm = null; // xterm-зеркало панели агента (ANSI-в
 
 const term = new Terminal({
   fontSize: 13,
-  fontFamily: 'Menlo, monospace',
+  fontFamily: '"JetBrains Mono", Menlo, monospace',
   theme: { background: '#0b1120' },
   cursorBlink: true,
   scrollback: 10000,
@@ -1076,11 +1076,48 @@ function herdrCloseDetail() {
 // их рендерит второй xterm — подсветку кода и цвета даёт сам TUI агента,
 // здесь только парсинг. Ввод в этот терминал не подключаем (кнопки и
 // текст шлют отдельно), поэтому и живого курсора быть не должно.
+// Строки чистой TUI-обвязки (рамки, заливки, тени, спиннер-блоки) агент
+// рисует на ширину терминала ПК — при переносе на узкий экран телефона
+// они превращаются в полосы блоков. Выкидываем строки, где есть
+// «рисователь» (box-drawing, полублоки, брайль-спиннеры), но ни одной
+// буквы или цифры: текст диалогов и статусов остаётся. Цвет не течёт
+// между строками: herdr начинает каждую со сброса SGR, а если строка
+// без кодов — подставляем активный цвет предыдущей.
+const HERDR_CHROME_RE = /[\u2500-\u257F\u2580-\u259F\u2800-\u28FF\u25CF\u25CB\u25C9\u25E5]/;
+const HERDR_CONTENT_RE = /[A-Za-z0-9А-Яа-яЁё]/;
+
+function herdrFilterAnsi(text) {
+  const out = [];
+  let carry = '';
+  for (const line of text.split('\n')) {
+    const plain = line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+    // Заливка фоном: видимых символов нет, но ANSI-коды есть — это фон
+    // TUI; пустые строки текста кодов не несут.
+    // Обвязка: есть «рисователь» (рамки/блоки/брайль), нет букв и цифр.
+    const drop = (!plain.trim() && line.includes('\x1b')) ||
+      (HERDR_CHROME_RE.test(plain) && !HERDR_CONTENT_RE.test(plain));
+    if (drop) continue;
+    // Хвост из пробелов и фоновых кодов (заливка до края панели ПК)
+    // отрезаем; на конце оставляем ровно один \r: без него xterm после
+    // \n не вернёт курсор в начало строки и получится лесенка.
+    const kept = line.replace(/([ \t\r]|\x1b\[[0-9;?]*m)+$/, '\r');
+    const seqs = kept.match(/\x1b\[[0-9;?]*m/g);
+    let next = carry;
+    if (seqs) {
+      next = '';
+      for (const s of seqs) next = (s === '\x1b[0m' || s === '\x1b[m') ? '' : s;
+    }
+    out.push(kept.includes('\x1b') ? kept : carry + kept);
+    carry = next;
+  }
+  return out.join('\n');
+}
+
 function herdrEnsureTerm() {
   if (herdrTerm) return;
   herdrTerm = new Terminal({
     fontSize: 12,
-    fontFamily: 'Menlo, monospace',
+    fontFamily: '"JetBrains Mono", Menlo, monospace',
     theme: { background: '#0b1120', cursor: '#00000000', cursorAccent: '#00000000' },
     cursorBlink: false,
     scrollback: 2000,
@@ -1116,7 +1153,7 @@ function herdrOnOutput(m) {
   const b = herdrTerm.buffer.active;
   const stick = b.viewportY >= b.baseY;
   herdrTerm.reset();
-  herdrTerm.write(m.text, () => { if (stick) herdrTerm.scrollToBottom(); });
+  herdrTerm.write(herdrFilterAnsi(m.text), () => { if (stick) herdrTerm.scrollToBottom(); });
 }
 
 function herdrStopTimer() {

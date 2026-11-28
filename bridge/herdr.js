@@ -103,12 +103,13 @@ function listWorkspaces() {
 
 // Чтение панели: herdr печатает ГОЛЫЙ текст (без JSON-обёртки), его и
 // возвращаем — телефон сам решает, как рендерить терминальный вывод.
-// С ansi=true отдаём сырой вывод с ANSI-кодами (--source recent --ansi):
-// цвета и подсветку кода рисует сам TUI агента, веб-клиент скармливает
-// их xterm. Голый текст оставлен для логов и отладки.
+// С ansi=true отдаём ЛОГИЧЕСКИЕ строки с ANSI-кодами (recent-unwrapped):
+// телефон переносит их на свою ширину. Целые строки (--source recent) —
+// это экранная сетка под терминал ПК (119 колонок), на телефоне TUI-обвязка
+// агента из неё рассыпается в полосы блоков.
 function readPane(pane, lines, ansi) {
   return run(ansi
-    ? ['pane', 'read', String(pane), '--source', 'recent', '--ansi', '--lines', String(lines)]
+    ? ['pane', 'read', String(pane), '--source', 'recent-unwrapped', '--ansi', '--lines', String(lines)]
     : ['pane', 'read', String(pane), '--source', 'recent-unwrapped', '--lines', String(lines)]);
 }
 

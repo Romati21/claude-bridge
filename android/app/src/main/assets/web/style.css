@@ -128,6 +128,21 @@ body.has-session #placeholder { display: none; }
    Компактно под телефон: полноширинные строки-тапы, статусы — цветные
    точки, вывод панели — тот же тёмный фон, что у терминала. */
 
+/* Терминальный шрифт с блочными элементами (▀▄█ U+2580–259F) и рамками
+   (U+2500–257F): фолбэк-моноширинный WebView на Android не содержит этих
+   глифов, и TUI-индикаторы агентов превращаются в квадраты. JetBrains Mono
+   — OFL, 92 КБ woff2, лежит локально в /vendor/fonts/. */
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/vendor/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400; font-style: normal; font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/vendor/fonts/JetBrainsMono-Bold.woff2') format('woff2');
+  font-weight: 700; font-style: normal; font-display: swap;
+}
+
 #herdrview {
   flex: 1; min-height: 0; display: flex; flex-direction: column;
   background: #0b1120; overflow: hidden;
