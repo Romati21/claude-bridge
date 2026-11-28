@@ -1083,11 +1083,16 @@ wss.on('connection', (ws, req) => {
           break;
         }
         const lines = Math.min(1000, Math.max(1, parseInt(m.lines, 10) || 300));
-        // ANSI-режим: телефон рендерит вывод в xterm — цвета и подсветку
-        // кода даёт сам TUI агента. Строки логические (unwrapped):
-        // клиент переносит их на ширину экрана телефона.
-        herdr.readPane(m.pane, lines, true).then((text) => {
-          ws.send(JSON.stringify({ type: 'herdrOutput', pane: m.pane, text, at: Date.now() }));
+        // Гибрид: plain-скроллбэк панели (без цветов, но с историей) плюс
+        // текущий экран в ANSI — цвета и подсветку кода даёт сам TUI агента.
+        // Оба источника — логические строки (unwrapped): клиент переносит
+        // их на ширину экрана телефона. ANSI herdr отдаёт только видимый
+        // экран, поэтому история живёт в plain-части.
+        Promise.all([
+          herdr.readPane(m.pane, lines, false),
+          herdr.readPane(m.pane, lines, true),
+        ]).then(([text, ansi]) => {
+          ws.send(JSON.stringify({ type: 'herdrOutput', pane: m.pane, text, ansi, at: Date.now() }));
         }, () => {
           ws.send(JSON.stringify({ type: 'herdrErr', op: 'read', pane: m.pane, message: 'Не удалось прочитать панель' }));
         });

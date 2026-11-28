@@ -42,8 +42,13 @@
         <div id="herdrTitle"></div>
         <span id="herdrBadge"></span>
       </div>
-      <!-- ANSI-вывод панели агента рендерится в xterm (см. app.js) -->
-      <div id="herdrTermBox"></div>
+      <!-- История панели: herdr хранит скроллбэк без цветов (обычный
+           текст, переносится по словам), живой экран ниже — xterm с
+           ANSI-подсветкой; контейнер скроллится нативно -->
+      <div id="herdrScroll">
+        <pre id="herdrHist"></pre>
+        <div id="herdrTermBox"></div>
+      </div>
       <div id="herdractions">
         <div id="herdrkeys">
           <button id="herdrEsc">Esc</button>

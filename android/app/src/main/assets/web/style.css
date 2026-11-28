@@ -204,10 +204,31 @@ body.has-session #placeholder { display: none; }
 .hbadge.blocked { color: #f87171; }
 .hbadge.done { color: #facc15; }
 .hbadge.unknown { color: #94a3b8; }
-#herdrTermBox {
-  flex: 1; min-height: 0; overflow: hidden;
-  padding: 4px 2px 4px 6px;
+/* История + живой экран скроллятся нативным контейнером: история — plain
+   (перенос по слову делает CSS), живой экран — xterm. Кастомные
+   touch-обработчики не нужны — палец листает сам контейнер. */
+#herdrScroll {
+  flex: 1; min-height: 0;
+  overflow-y: auto;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  background: #0b1120;
 }
+#herdrHist {
+  margin: 0; padding: 8px 8px 2px 6px;
+  font-family: "JetBrains Mono", Menlo, monospace;
+  font-size: 12px; line-height: 1.35;
+  white-space: pre-wrap; overflow-wrap: anywhere;
+  color: #8ea2bf;
+}
+#herdrTermBox {
+  padding: 2px 2px 4px 6px;
+}
+/* Терминал зеркала целиком помещается в rows (высоту подгоняет
+   herdrOnOutput), внутренний скроллвью xterm не нужен и не должен
+   перехватывать жест — листает родительский #herdrScroll */
+#herdrTermBox .xterm-viewport { overflow-y: hidden; }
 #herdractions { background: #1e293b; padding: 6px 8px 8px; }
 #herdrkeys { display: flex; gap: 4px; padding-bottom: 6px; }
 #herdrkeys button {

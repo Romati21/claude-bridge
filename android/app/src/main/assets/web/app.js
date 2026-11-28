@@ -1039,13 +1039,19 @@ function herdrOpenDetail(pane) {
   herdrEnsureTerm();
   herdrFitTerm();
   herdrTerm.reset();
-  send({ type: 'herdrRead', pane, lines: 300 });
+  herdrLastPayload = ''; // данные прошлой панели не должны гасить первый рендер
+  $('#herdrHist').textContent = '';
+  $('#herdrScroll').scrollTop = 0;
+  // История для чтения: 1000 строк (максимум сервера). Опрос ниже берёт
+  // 300 ради трафика.
+  send({ type: 'herdrRead', pane, lines: 1000 });
   if (!herdrTimer) {
     // опрашиваем панель, только пока detail открыт, режим herdr активен
     // и вкладка видима — в фоне трафика не создаём
     herdrTimer = setInterval(() => {
       if (!herdr.open || herdr.pane == null) { herdrStopTimer(); return; }
       if (document.visibilityState !== 'visible') return;
+      if (!herdrAtBottom()) return; // читают историю — живой экран не нужен
       send({ type: 'herdrRead', pane: herdr.pane, lines: 300 });
     }, HERDR_POLL_MS);
   }
@@ -1069,6 +1075,8 @@ function herdrCloseDetail() {
   $('#herdrdetail').classList.add('hidden');
   $('#herdrlist').classList.remove('hidden');
   if (herdrTerm) herdrTerm.reset(); // не держим вывод чужой панели в памяти
+  $('#herdrHist').textContent = '';
+  herdrLastPayload = '';
   $('#herdrInput').value = '';
 }
 
@@ -1120,40 +1128,95 @@ function herdrEnsureTerm() {
     fontFamily: '"JetBrains Mono", Menlo, monospace',
     theme: { background: '#0b1120', cursor: '#00000000', cursorAccent: '#00000000' },
     cursorBlink: false,
-    scrollback: 2000,
+    // Только живой экран (история — в herdrHist выше). Скроллбэк нужен на
+    // момент записи: пока экран от переносов длиннее rows, строки текут в
+    // него; после записи высоту подгоняем под фактическую длину буфера.
+    scrollback: 1000,
     convertEol: false, // в ANSI-выводе честные \r\n, конвертация только испортит
   });
   herdrTerm.open($('#herdrTermBox'));
 }
 
-// Размер под контейнер. FitAddon не используется (вендорский бандл без него),
+// Ширина под контейнер (перенос логических строк на ширину телефона).
+// Высоту контейнером не задаём — она подгоняется под фактический вывод в
+// herdrOnOutput. FitAddon не используется (вендорский бандл без него),
 // измеряем ячейку тем же приватным API, что и cellSize() основного терминала.
 function herdrFitTerm() {
   if (!herdrTerm) return;
   const box = $('#herdrTermBox');
   if (!box.clientWidth) return; // detail скрыт — нечего мерить
-  let cw = 8, ch = 17;
+  let cw = 8;
   try {
     const d = herdrTerm._core._renderService.dimensions.css.cell;
-    if (d.width && d.height) { cw = d.width; ch = d.height; }
+    if (d.width) cw = d.width;
   } catch {}
-  herdrTerm.resize(
-    Math.max(20, Math.floor(box.clientWidth / cw)),
-    Math.max(6, Math.floor(box.clientHeight / ch)),
-  );
+  const cols = Math.max(20, Math.floor(box.clientWidth / cw));
+  if (cols !== herdrTerm.cols) herdrTerm.resize(cols, Math.max(1, herdrTerm.rows));
 }
+
+// Фильтр обвязки для plain-истории (ANSI там нет): рамки, полублоки,
+// спиннеры-брайль и пустые строки выбрасываем, хвостовые пробелы и \r гасим.
+function herdrFilterPlain(text) {
+  return text.split('\n')
+    .map((line) => line.replace(/\r/g, '').replace(/\s+$/, ''))
+    .filter((line) => line && !(HERDR_CHROME_RE.test(line) && !HERDR_CONTENT_RE.test(line)));
+}
+
+// Панель отдаёт текущий экран дважды: хвостом plain-истории и отдельным
+// ANSI-экраном для xterm. Дубликат срезаем по наибольшему совпавшему
+// суффиксу логических строк (полное совпадение не гарантировано — TUI
+// успевает перерисоваться между двумя вызовами CLI).
+function herdrTrimHist(hist, ansiText) {
+  // ANSI-строки чистим и фильтруем тем же правилом, что и историю:
+  // иначе рамочные строки экрана (┃, ╹▀▀▀), которых в отфильтрованной
+  // истории нет, обрывают сравнение суффикса на первой же рамке.
+  const a = ansiText.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('\n')
+    .map((line) => line.replace(/\r/g, '').replace(/\s+$/, ''))
+    .filter((line) => line && !(HERDR_CHROME_RE.test(line) && !HERDR_CONTENT_RE.test(line)));
+  let k = Math.min(a.length, hist.length);
+  while (k > 0) {
+    const seg = a.slice(a.length - k);
+    if (hist.slice(hist.length - k).every((v, i) => v === seg[i])) {
+      return hist.slice(0, hist.length - k);
+    }
+    k--;
+  }
+  return hist;
+}
+
+// Контейнер не докручен до низа — пользователь читает историю.
+function herdrAtBottom() {
+  const sc = $('#herdrScroll');
+  return sc.scrollHeight - sc.scrollTop - sc.clientHeight <= 60;
+}
+
+let herdrLastPayload = '';
 
 function herdrOnOutput(m) {
   if (m.pane !== herdr.pane) return; // поздний ответ уже закрытой панели
-  if (!m.text) return;
+  if (!m.text && !m.ansi) return;
   herdrEnsureTerm();
   herdrFitTerm();
-  // «у низа» меряем до reset: каждый herdrOutput — последние N строк
-  // целиком, а не инкремент, буфер пересобирается с нуля
-  const b = herdrTerm.buffer.active;
-  const stick = b.viewportY >= b.baseY;
+  // Без изменений с прошлого опроса — перерисовка только дёрнет скролл.
+  // Читает историю (не у низа) — тем более не трогаем: возврат к низу
+  // подтянет свежее на ближайшем опросе.
+  const payload = (m.text || '') + '\u0000' + (m.ansi || '');
+  if (payload === herdrLastPayload || !herdrAtBottom()) return;
+  herdrLastPayload = payload;
+  // Гибрид: история — plain-скроллбэк панели (перенос по словам делает CSS),
+  // живой экран ниже — xterm с ANSI-подсветкой.
+  const hist = herdrTrimHist(herdrFilterPlain(m.text || ''), m.ansi || '');
+  $('#herdrHist').textContent = hist.join('\n');
   herdrTerm.reset();
-  herdrTerm.write(herdrFilterAnsi(m.text), () => { if (stick) herdrTerm.scrollToBottom(); });
+  herdrTerm.write(herdrFilterAnsi(m.ansi || ''), () => {
+    // Экран, разросшийся от переносов выше rows, утёк в скроллбэк —
+    // раздвигаем терминал до фактической длины буфера, чтобы живой экран
+    // был виден целиком, и держим контейнер у низа.
+    const len = Math.min(400, herdrTerm.buffer.active.length);
+    if (len > herdrTerm.rows) herdrTerm.resize(herdrTerm.cols, len);
+    const sc = $('#herdrScroll');
+    sc.scrollTop = sc.scrollHeight;
+  });
 }
 
 function herdrStopTimer() {
