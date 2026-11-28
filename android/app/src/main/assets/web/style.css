@@ -189,12 +189,9 @@ body.has-session #placeholder { display: none; }
 .hbadge.blocked { color: #f87171; }
 .hbadge.done { color: #facc15; }
 .hbadge.unknown { color: #94a3b8; }
-#herdrOut {
-  flex: 1; min-height: 0; overflow-y: auto;
-  margin: 0; padding: 8px;
-  font-family: Menlo, monospace; font-size: 13px; line-height: 1.45;
-  white-space: pre-wrap; word-break: break-all;
-  color: #e2e8f0;
+#herdrTermBox {
+  flex: 1; min-height: 0; overflow: hidden;
+  padding: 4px 2px 4px 6px;
 }
 #herdractions { background: #1e293b; padding: 6px 8px 8px; }
 #herdrkeys { display: flex; gap: 4px; padding-bottom: 6px; }

@@ -103,9 +103,13 @@ function listWorkspaces() {
 
 // Чтение панели: herdr печатает ГОЛЫЙ текст (без JSON-обёртки), его и
 // возвращаем — телефон сам решает, как рендерить терминальный вывод.
-function readPane(pane, lines) {
-  return run(['pane', 'read', String(pane),
-    '--source', 'recent-unwrapped', '--lines', String(lines)]);
+// С ansi=true отдаём сырой вывод с ANSI-кодами (--source recent --ansi):
+// цвета и подсветку кода рисует сам TUI агента, веб-клиент скармливает
+// их xterm. Голый текст оставлен для логов и отладки.
+function readPane(pane, lines, ansi) {
+  return run(ansi
+    ? ['pane', 'read', String(pane), '--source', 'recent', '--ansi', '--lines', String(lines)]
+    : ['pane', 'read', String(pane), '--source', 'recent-unwrapped', '--lines', String(lines)]);
 }
 
 // Логические клавиши (esc, enter, стрелки…): имена клавиш валидирует сам

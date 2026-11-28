@@ -28,6 +28,7 @@ let herdrTimer = null; // опрос открытой панели
 let herdrToastTimer = null; // автоскрытие тоста herdr
 let herdrNotifyPane = null; // панель последнего herdr-уведомления в баннере:
                             // status working по ней гасит баннер, как телефон
+let herdrTerm = null; // xterm-зеркало панели агента (ANSI-вывод), см. ниже
 
 // ------------------------------------------------------------ terminal
 
@@ -63,6 +64,7 @@ function viewport() {
 }
 
 const refit = () => {
+  herdrFitTerm(); // hoisted function declaration — ок до определения
   if (!current) return;
   const v = viewport();
   send({ type: 'resize', id: current, cols: v.cols, rows: v.rows });
@@ -1030,9 +1032,13 @@ function herdrRow(a) {
 function herdrOpenDetail(pane) {
   herdr.pane = pane;
   herdrRefreshDetail();
-  $('#herdrOut').textContent = '';
   $('#herdrlist').classList.add('hidden');
   $('#herdrdetail').classList.remove('hidden');
+  // xterm не может измерить скрытый контейнер — создаём/фитим только
+  // когда detail уже показан
+  herdrEnsureTerm();
+  herdrFitTerm();
+  herdrTerm.reset();
   send({ type: 'herdrRead', pane, lines: 300 });
   if (!herdrTimer) {
     // опрашиваем панель, только пока detail открыт, режим herdr активен
@@ -1062,21 +1068,59 @@ function herdrCloseDetail() {
   herdr.pane = null;
   $('#herdrdetail').classList.add('hidden');
   $('#herdrlist').classList.remove('hidden');
-  $('#herdrOut').textContent = '';
+  if (herdrTerm) herdrTerm.reset(); // не держим вывод чужой панели в памяти
   $('#herdrInput').value = '';
 }
 
-function herdrStopTimer() {
-  if (herdrTimer) { clearInterval(herdrTimer); herdrTimer = null; }
+// Зеркало панели агента: herdrOutput приходит с ANSI-кодами (--ansi),
+// их рендерит второй xterm — подсветку кода и цвета даёт сам TUI агента,
+// здесь только парсинг. Ввод в этот терминал не подключаем (кнопки и
+// текст шлют отдельно), поэтому и живого курсора быть не должно.
+function herdrEnsureTerm() {
+  if (herdrTerm) return;
+  herdrTerm = new Terminal({
+    fontSize: 12,
+    fontFamily: 'Menlo, monospace',
+    theme: { background: '#0b1120', cursor: '#00000000', cursorAccent: '#00000000' },
+    cursorBlink: false,
+    scrollback: 2000,
+    convertEol: false, // в ANSI-выводе честные \r\n, конвертация только испортит
+  });
+  herdrTerm.open($('#herdrTermBox'));
+}
+
+// Размер под контейнер. FitAddon не используется (вендорский бандл без него),
+// измеряем ячейку тем же приватным API, что и cellSize() основного терминала.
+function herdrFitTerm() {
+  if (!herdrTerm) return;
+  const box = $('#herdrTermBox');
+  if (!box.clientWidth) return; // detail скрыт — нечего мерить
+  let cw = 8, ch = 17;
+  try {
+    const d = herdrTerm._core._renderService.dimensions.css.cell;
+    if (d.width && d.height) { cw = d.width; ch = d.height; }
+  } catch {}
+  herdrTerm.resize(
+    Math.max(20, Math.floor(box.clientWidth / cw)),
+    Math.max(6, Math.floor(box.clientHeight / ch)),
+  );
 }
 
 function herdrOnOutput(m) {
   if (m.pane !== herdr.pane) return; // поздний ответ уже закрытой панели
-  const out = $('#herdrOut');
-  // автоскролл — только если пользователь у низа; читает историю — не дёргаем
-  const stick = out.scrollHeight - out.scrollTop - out.clientHeight < 60;
-  out.textContent = m.text || '';
-  if (stick) out.scrollTop = out.scrollHeight;
+  if (!m.text) return;
+  herdrEnsureTerm();
+  herdrFitTerm();
+  // «у низа» меряем до reset: каждый herdrOutput — последние N строк
+  // целиком, а не инкремент, буфер пересобирается с нуля
+  const b = herdrTerm.buffer.active;
+  const stick = b.viewportY >= b.baseY;
+  herdrTerm.reset();
+  herdrTerm.write(m.text, () => { if (stick) herdrTerm.scrollToBottom(); });
+}
+
+function herdrStopTimer() {
+  if (herdrTimer) { clearInterval(herdrTimer); herdrTimer = null; }
 }
 
 $('#herdrBack').addEventListener('click', () => { herdrCloseDetail(); herdrRenderList(); });

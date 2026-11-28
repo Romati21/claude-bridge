@@ -1083,7 +1083,9 @@ wss.on('connection', (ws, req) => {
           break;
         }
         const lines = Math.min(1000, Math.max(1, parseInt(m.lines, 10) || 300));
-        herdr.readPane(m.pane, lines).then((text) => {
+        // ANSI-режим: телефон рендерит вывод в xterm — цвета и подсветку
+        // кода даёт сам TUI агента.
+        herdr.readPane(m.pane, lines, true).then((text) => {
           ws.send(JSON.stringify({ type: 'herdrOutput', pane: m.pane, text, at: Date.now() }));
         }, () => {
           ws.send(JSON.stringify({ type: 'herdrErr', op: 'read', pane: m.pane, message: 'Не удалось прочитать панель' }));
